@@ -35,6 +35,5 @@ Personal, educational, research and other permitted noncommercial uses are allow
 
 Commercial use requires a separate written license from the copyright holder.
 
-No trademark rights to the Relay name, logo or brand identity are granted under the software license.
 
 Copyright © 2026 Ripudaman Singh Rathore.
