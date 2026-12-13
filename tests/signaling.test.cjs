@@ -9,7 +9,7 @@ test('room signaling is isolated and TURN credentials are short lived', { timeou
   const port = 31000 + Math.floor(Math.random() * 10000)
   const secret = 'test-only-secret'
   const server = spawn(process.execPath, ['server.js'], {
-    env: { ...process.env, NODE_ENV: 'production', PORT: String(port), EXPRESSTURN_SECRET: secret },
+    env: { ...process.env, NODE_ENV: 'production', PORT: String(port), TURN_URLS: 'turn:turn.example.test:3478', TURN_SECRET: secret },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   t.after(() => server.kill())
@@ -32,6 +32,7 @@ test('room signaling is isolated and TURN credentials are short lived', { timeou
   const [, servers] = await join(clients[0], room)
   const turn = servers.find((item) => item.username)
   assert.ok(turn)
+  assert.deepEqual(turn.urls, ['turn:turn.example.test:3478'])
   assert.equal(turn.credential, createHmac('sha1', secret).update(turn.username).digest('base64'))
   assert.ok(Number(turn.username.split(':')[0]) > Date.now() / 1000)
   await join(clients[1], room)
@@ -46,4 +47,25 @@ test('room signaling is isolated and TURN credentials are short lived', { timeou
   await new Promise((resolve) => setTimeout(resolve, 300))
   assert.equal(received.length, 1)
   assert.equal(received[0].offer.sdp, 'authorized')
+
+  // A disconnected participant releases the slot and is announced to its peer.
+  const peerLeft = once(clients[0], 'peer-left')
+  clients[1].disconnect()
+  const [departure] = await peerLeft
+  assert.ok(departure.peerId)
+  const peerJoined = once(clients[0], 'peer-joined')
+  const [remaining] = await join(clients[2], room)
+  assert.equal(remaining.length, 1)
+  assert.equal(remaining[0].peerId, clients[0].id)
+  assert.equal((await peerJoined)[0].peerId, clients[2].id)
+
+  // A new socket can rejoin after a disconnection and receives the current peers.
+  const departedAgain = once(clients[0], 'peer-left')
+  clients[2].disconnect()
+  await departedAgain
+  clients[1].connect()
+  await once(clients[1], 'connect')
+  const [rejoinedPeers] = await join(clients[1], room)
+  assert.equal(rejoinedPeers.length, 1)
+  assert.equal(rejoinedPeers[0].peerId, clients[0].id)
 })

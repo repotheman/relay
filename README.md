@@ -2,11 +2,23 @@
 
 Install dependencies with `pnpm install`, then run `pnpm dev`. The custom server provides both the Next.js app and Socket.IO signaling. To use a production build, run `pnpm build` followed by `pnpm start`.
 
-## ExpressTURN
+Run `pnpm lint` and `pnpm typecheck` for static checks, `pnpm test` for the signaling integration test, and `pnpm test:browser` for browser tests. The signaling test requires a production build and permission to bind a local port. Install the browser for the browser tests with `pnpm exec playwright install chromium`. See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidance.
 
-Copy `.env.example` to `.env.local`. Set `EXPRESSTURN_URLS` to the TURN URL or comma-separated URLs supplied by your ExpressTURN account and `EXPRESSTURN_SECRET` to its shared secret. Shared-secret authentication must be enabled for that account. The server generates one-hour TURN credentials and never sends the shared secret to browsers. Restart the server after changing the file. Share the HTTPS ngrok URL with the other participant.
+If a development server is already using the project build directory, `pnpm verify:build` checks a production Webpack build in a temporary copy without stopping that server. This is an additional check; `pnpm build` remains the standard build command.
 
-If your account offers only a static TURN username and password, set `EXPRESSTURN_USERNAME` and `EXPRESSTURN_PASSWORD` instead of the secret. These are client credentials and will be exposed to anyone who joins a room; use restricted credentials and monitor usage. Never use your account password or API key. Do not put your TURN shared secret in a `NEXT_PUBLIC_` variable.
+## Architecture
+
+`server.js` hosts Next.js and Socket.IO signaling and enforces two-person rooms; `lib/turn.cjs` prepares STUN/TURN configuration. `app/page.tsx` coordinates the user flow, while `lib/use-peer-connections.ts` manages peer connections and recovery. `components/video-views.tsx` and `components/chat-panel.tsx` render call views, `lib/media-devices.ts` acquires available devices, `lib/ice-candidates.ts` buffers and serializes candidates, and `lib/room.ts` contains room-ID and chat encryption helpers. Media is exchanged using WebRTC; signaling and encrypted chat messages pass through the server. The app keeps room and participant state in memory, so a server restart disconnects calls.
+
+## Call troubleshooting
+
+Open Relay over HTTPS (or localhost) so browsers can access camera and microphone. If a call works on the same network but not across networks, check that TURN credentials are configured and that both clients can reach the relay. Test the TURN URL and credentials with the WebRTC Trickle ICE sample and look for a `relay` candidate. Restart Relay after changing environment variables. Test an actual call on two networks; obtaining a relay candidate alone does not prove media can flow between participants.
+
+## TURN configuration
+
+Copy `.env.example` to `.env.local`. Set `TURN_URLS` to your provider's TURN URL or comma-separated URLs and `TURN_SECRET` to its shared secret. Shared-secret authentication must be enabled by the provider. The server generates one-hour TURN credentials and never sends the shared secret to browsers. Restart the server after changing the file. If using ngrok, share the HTTPS URL with the other participant.
+
+If your account offers only a static TURN username and password, set `TURN_USERNAME` and `TURN_PASSWORD` instead of the secret. These are client credentials and will be exposed to anyone who joins a room; use restricted credentials and monitor usage. Never use your account password or API key. Do not put your TURN shared secret in a `NEXT_PUBLIC_` variable. The legacy `EXPRESSTURN_URLS`, `EXPRESSTURN_SECRET`, `EXPRESSTURN_USERNAME`, and `EXPRESSTURN_PASSWORD` names remain supported; the corresponding `TURN_` value takes precedence when set.
 
 Without configured TURN credentials, direct connections can still work, but calls across restrictive networks may fail. ExpressTURN's relay, account settings, quota, and connectivity must be verified with a real call.
 

@@ -2,216 +2,35 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { io, type Socket } from 'socket.io-client'
+import Image from 'next/image'
+import { generateSecureRoomId, encryptMessage, decryptMessage } from '@/lib/room'
+import { LocalVideoView, RemoteVideoView } from '@/components/video-views'
+import { ChatPanel, type ChatMessage } from '@/components/chat-panel'
+import { usePeerConnections, type CallPhase } from '@/lib/use-peer-connections'
+import { acquireMedia, type MediaAvailability } from '@/lib/media-devices'
 import {
   ArrowLeftRight, Check, Copy, LayoutGrid, LockKeyhole, Maximize2,
-  MessageCircle, Mic, MicOff, MonitorUp, MonitorX, PhoneOff, RefreshCw, Send,
-  ShieldCheck, Users, Video, VideoOff, Wifi,
+  Mic, MicOff, MonitorUp, MonitorX, PhoneOff, RefreshCw,
+  Users, Video, VideoOff, Wifi,
 } from 'lucide-react'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type ChatMessage = { id: string; author: string; text: string; mine: boolean; time: string }
-type RemotePeer  = { stream: MediaStream | null; name: string }
-
-// ─── Cryptographically Secure Room ID Generator ──────────────────────────────
-// Generates unguessable 16-character IDs like '7k3w-8mpq-94zb-x12f' (~78 bits entropy)
-function generateSecureRoomId(): string {
-  const chars = '23456789abcdefghjkmnpqrstuvwxyz'
-  const bytes = new Uint8Array(16)
-  if (typeof window !== 'undefined' && window.crypto) {
-    window.crypto.getRandomValues(bytes)
-  }
-  let id = ''
-  for (let i = 0; i < 16; i++) {
-    if (i > 0 && i % 4 === 0) id += '-'
-    id += chars[bytes[i] % chars.length]
-  }
-  return id
-}
-
-// ─── Crypto helpers (AES-GCM for chat, DTLS-SRTP handles video) ──────────────
-
-async function deriveKey(room: string) {
-  const bytes = new TextEncoder().encode(room)
-  return crypto.subtle.importKey(
-    'raw',
-    await crypto.subtle.digest('SHA-256', bytes),
-    'AES-GCM',
-    false,
-    ['encrypt', 'decrypt'],
-  )
-}
-
-async function encryptMessage(room: string, text: string) {
-  const iv  = crypto.getRandomValues(new Uint8Array(12))
-  const key = await deriveKey(room)
-  const data = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    key,
-    new TextEncoder().encode(text),
-  )
-  return `${btoa(String.fromCharCode(...iv))}.${btoa(String.fromCharCode(...new Uint8Array(data)))} `
-}
-
-async function decryptMessage(room: string, payload: string) {
-  const [ivPart, dataPart] = payload.trim().split('.')
-  const iv   = Uint8Array.from(atob(ivPart),   (c) => c.charCodeAt(0))
-  const data = Uint8Array.from(atob(dataPart), (c) => c.charCodeAt(0))
-  const plain = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv },
-    await deriveKey(room),
-    data,
-  )
-  return new TextDecoder().decode(plain)
-}
-
-// ─── Video Tile Components ───────────────────────────────────────────────────
-
-function LocalVideoView({
-  stream,
-  cameraOff,
-  name,
-  isSmall = false,
-}: {
-  stream: MediaStream | null
-  cameraOff: boolean
-  name: string
-  isSmall?: boolean
-}) {
-  const ref = useRef<HTMLVideoElement>(null)
-  useEffect(() => {
-    const video = ref.current
-    if (!video || !stream) return
-    if (video.srcObject === stream) return
-    video.srcObject = stream
-    video.play().catch(() => {})
-  }, [stream])
-
-  return (
-    <div className="relative size-full overflow-hidden bg-[#131920] flex items-center justify-center">
-      <video
-        ref={ref}
-        autoPlay
-        muted
-        playsInline
-        className={`size-full object-cover ${cameraOff ? 'hidden' : ''}`}
-      />
-      <div className={`${cameraOff ? 'flex' : 'hidden'} absolute inset-0 items-center justify-center`}>
-        <div className={`grid ${isSmall ? 'size-12 text-sm' : 'size-24 text-3xl'} place-items-center rounded-full bg-[#25303b] text-white`}>
-          {name.slice(0, 2).toUpperCase()}
-        </div>
-      </div>
-
-      
-      <div className="absolute left-3 top-3 rounded-md bg-black/60 backdrop-blur-md px-2.5 py-1 text-xs text-white">
-        You · {name}
-      </div>
-    </div>
-  )
-}
-
-function RemoteVideoView({
-  stream,
-  name,
-  isSmall = false,
-}: {
-  stream: MediaStream | null
-  name: string
-  isSmall?: boolean
-}) {
-  const ref = useRef<HTMLVideoElement>(null)
-  const [playBlocked, setPlayBlocked] = useState(false)
-
-  useEffect(() => {
-    const video = ref.current
-    if (!video || !stream) return
-
-    // Only re-attach if the stream actually changed
-    if (video.srcObject === stream) return
-    video.srcObject = stream
-
-    // Small delay lets the browser settle the srcObject before we call play().
-    // Without this, rapid React renders can cause "play() interrupted by new load".
-    const timer = setTimeout(() => {
-      if (video.paused) {
-        video.play()
-          .then(() => setPlayBlocked(false))
-          .catch((err) => {
-            if (err.name === 'NotAllowedError') {
-              console.warn('[WebRTC] Autoplay blocked, tap required')
-              setPlayBlocked(true)
-            }
-            // AbortError is harmless — just means React re-rendered; ignore it
-          })
-      }
-    }, 100)
-
-    return () => clearTimeout(timer)
-  }, [stream])
-
-  const handleManualPlay = (e: React.MouseEvent) => {
-    e.stopPropagation()
-    const video = ref.current
-    if (video) {
-      video
-        .play()
-        .then(() => setPlayBlocked(false))
-        .catch(() => {
-          // Fallback: Start muted if audio policy is stubborn, then unmute
-          video.muted = true
-          video.play().then(() => {
-            video.muted = false
-            setPlayBlocked(false)
-          }).catch(console.error)
-        })
-    }
-  }
-
-  if (!stream) {
-    return (
-      <div className="relative size-full overflow-hidden bg-[#131920] flex flex-col items-center justify-center p-4">
-        <div className={`grid ${isSmall ? 'size-12 text-sm' : 'size-20 sm:size-24 text-2xl sm:text-3xl'} place-items-center rounded-full bg-[#25303b] text-white animate-pulse`}>
-          {name.slice(0, 2).toUpperCase()}
-        </div>
-        <p className="mt-3 text-xs sm:text-sm text-[#8d96a3]">
-          Connecting with {name}…
-        </p>
-      </div>
-    )
-  }
-
-  return (
-    <div className="relative size-full overflow-hidden bg-[#131920]">
-      <video
-        ref={ref}
-        autoPlay
-        playsInline
-        className="size-full object-cover"
-      />
-      {playBlocked && (
-        <button
-          type="button"
-          onClick={handleManualPlay}
-          className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-black/85 p-4 text-center cursor-pointer transition-opacity backdrop-blur-sm border-none focus:outline-none"
-        >
-          <div className="grid size-14 place-items-center rounded-full bg-[#c7f36b] text-[#0a0d12] shadow-2xl mb-3 animate-pulse">
-            <Video className="size-7" />
-          </div>
-          <span className="font-semibold text-white text-base">Tap to play {name}&apos;s stream</span>
-          <span className="text-xs text-[#c7f36b] mt-1.5 font-medium">Click / Tap anywhere on this box</span>
-        </button>
-      )}
-      <div className="absolute left-3 top-3 rounded-md bg-black/60 backdrop-blur-md px-2.5 py-1 text-xs text-white">
-        {name}
-      </div>
-    </div>
-  )
+function mediaNotice(availability: MediaAvailability, preview: boolean): string {
+  if (availability === 'video-only') return 'Microphone unavailable. You can join with video only.'
+  if (availability === 'audio-only') return 'Camera unavailable. You can join with audio only.'
+  if (availability === 'unsupported') return 'Camera access is unavailable. Open this site over HTTPS (or localhost) in a supported browser.'
+  if (availability === 'unavailable') return preview
+    ? 'Preview unavailable. Check camera and microphone permissions, or join without a preview.'
+    : 'Camera and microphone unavailable. Check browser permissions and rejoin to retry.'
+  return ''
 }
 
 // ─── Main page ────────────────────────────────────────────────────────────────
 
 export default function Page() {
   const [mounted,        setMounted]        = useState(false)
+  const [theme,          setTheme]          = useState<'light' | 'dark'>('dark')
   const [origin,         setOrigin]         = useState('')
   const [joined,         setJoined]         = useState(false)
   const [name,           setName]           = useState('Alex Morgan')
@@ -223,32 +42,44 @@ export default function Page() {
   const [sharing,        setSharing]        = useState(false)
   const [shareError,     setShareError]     = useState('')
   const [mediaError,     setMediaError]     = useState('')
+  const [turnWarning,    setTurnWarning]    = useState('')
   const [shareAudioNotice, setShareAudioNotice] = useState('')
-  const [chatOpen,       setChatOpen]       = useState(true)
+  const [chatOpen,       setChatOpen]       = useState(false)
   const [draft,          setDraft]          = useState('')
   const [messages,       setMessages]       = useState<ChatMessage[]>([])
   const [status,         setStatus]         = useState<'offline' | 'connecting' | 'connected'>('offline')
-  const [remotePeers,    setRemotePeers]    = useState<Map<string, RemotePeer>>(new Map())
+  const [callPhase,      setCallPhase]      = useState<CallPhase>('preparing')
   const [localStream,    setLocalStream]    = useState<MediaStream | null>(null)
+  const [previewBusy,    setPreviewBusy]    = useState(false)
+  const [devices,        setDevices]        = useState<MediaDeviceInfo[]>([])
+  const [cameraId,       setCameraId]       = useState('')
+  const [microphoneId,   setMicrophoneId]   = useState('')
   const [layout,         setLayout]         = useState<'pip' | 'split'>('pip')
   const [isSwapped,      setIsSwapped]      = useState(false)
 
   const socketRef       = useRef<Socket | null>(null)
   const iceServersRef   = useRef<RTCIceServer[]>([{ urls: 'stun:stun.l.google.com:19302' }])
-  const localVideoRef   = useRef<HTMLVideoElement>(null)
   const streamRef       = useRef<MediaStream | null>(null)
   const screenRef       = useRef<MediaStream | null>(null)
   const audioMixRef     = useRef<{ context: AudioContext; track: MediaStreamTrack } | null>(null)
-  const peersRef          = useRef<Map<string, RTCPeerConnection>>(new Map())
-  const candidateQueueRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map())
-  const peerStreamsRef     = useRef<Map<string, MediaStream>>(new Map())
-  const messagesEndRef    = useRef<HTMLDivElement>(null)
+  const presentPeersRef   = useRef<Set<string>>(new Set())
+  const connectionEpochRef = useRef(0)
+  const previewEpochRef = useRef(0)
   // Promise that resolves once getUserMedia has finished (success or failure)
   const streamReadyRef  = useRef<Promise<MediaStream | null>>(Promise.resolve(null))
+  const { remotePeers, peersRef, removePeer, candidateQueue, createPeerConnection, clearPeerConnections } = usePeerConnections({
+    socketRef, iceServersRef, streamRef, screenRef, audioMixRef, setCallPhase, setMediaError,
+  })
 
   // Detect room from query parameter (e.g. ?room=xyz) or generate a strong ID
+  // The initial server render intentionally has no access to the URL or browser preferences.
+  /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     setMounted(true)
+    const savedTheme = localStorage.getItem('relay-theme')
+    const initialTheme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+    setTheme(initialTheme)
+    document.documentElement.dataset.relayTheme = initialTheme
     if (typeof window !== 'undefined') {
       setOrigin(window.location.origin)
       const params = new URLSearchParams(window.location.search)
@@ -261,11 +92,14 @@ export default function Page() {
       }
     }
   }, [])
+  /* eslint-enable react-hooks/set-state-in-effect */
 
-  // Auto-scroll chat to latest message
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
+  function toggleTheme() {
+    const next = theme === 'dark' ? 'light' : 'dark'
+    setTheme(next)
+    document.documentElement.dataset.relayTheme = next
+    localStorage.setItem('relay-theme', next)
+  }
 
   function refreshRoomId() {
     const newId = generateSecureRoomId()
@@ -280,116 +114,42 @@ export default function Page() {
 
   // Global cleanup on unmount
   useEffect(() => () => {
+    previewEpochRef.current += 1
     socketRef.current?.disconnect()
     screenRef.current?.getTracks().forEach((t) => t.stop())
     audioMixRef.current?.track.stop()
     void audioMixRef.current?.context.close()
     streamRef.current?.getTracks().forEach((t) => t.stop())
-    peersRef.current.forEach((pc) => pc.close())
-  }, [])
-
-  // ── Peer helpers ────────────────────────────────────────────────────────────
-
-  function removePeer(peerId: string) {
-    peersRef.current.get(peerId)?.close()
-    peersRef.current.delete(peerId)
-    candidateQueueRef.current.delete(peerId)
-    peerStreamsRef.current.delete(peerId)
-    setRemotePeers((prev) => {
-      const next = new Map(prev)
-      next.delete(peerId)
-      return next
-    })
-  }
-
-  async function drainCandidateQueue(peerId: string, pc: RTCPeerConnection) {
-    const queue = candidateQueueRef.current.get(peerId) || []
-    if (queue.length > 0) {
-      for (const cand of queue) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(cand))
-        } catch (err) {
-          console.warn('[WebRTC] Error applying buffered ICE candidate:', err)
-        }
-      }
-      candidateQueueRef.current.delete(peerId)
-    }
-  }
-
-  function createPeerConnection(peerId: string, peerName: string): RTCPeerConnection {
-    const existing = peersRef.current.get(peerId)
-    if (existing) {
-      return existing
-    }
-
-    const pc = new RTCPeerConnection({ iceServers: iceServersRef.current })
-
-    // Push local tracks into the peer connection
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => {
-        const outgoing = track.kind === 'video'
-          ? screenRef.current?.getVideoTracks()[0] || track
-          : audioMixRef.current?.track || track
-        pc.addTrack(outgoing, streamRef.current!)
-      })
-    }
-
-    // Forward ICE candidates to target peer via signaling
-    pc.onicecandidate = ({ candidate }) => {
-      if (candidate && socketRef.current) {
-        socketRef.current.emit('webrtc-ice', { targetId: peerId, candidate })
-      }
-    }
-
-    // When remote media arrives — use a STABLE MediaStream per peer so
-    // the React state reference doesn't change on every track, which would
-    // trigger useEffect → play() → AbortError loops.
-    pc.ontrack = (event) => {
-      console.log(`[WebRTC] Got ${event.track.kind} track from ${peerId}`)
-
-      // Get or create one stable MediaStream for this peer
-      let peerStream = peerStreamsRef.current.get(peerId)
-      if (!peerStream) {
-        peerStream = event.streams?.[0] || new MediaStream()
-        peerStreamsRef.current.set(peerId, peerStream)
-      }
-
-      // Add the track if it's not already in the stream
-      if (!peerStream.getTracks().some((t) => t.id === event.track.id)) {
-        peerStream.addTrack(event.track)
-      }
-
-      // Update React state — the stream REFERENCE stays the same after the
-      // first call, so RemoteVideoView's useEffect won't re-fire and spam play().
-      setRemotePeers((prev) => {
-        const existing = prev.get(peerId)
-        if (existing?.stream === peerStream) {
-          // Same reference already stored — no state update needed
-          return prev
-        }
-        return new Map(prev).set(peerId, { stream: peerStream, name: peerName })
-      })
-    }
-
-    pc.onconnectionstatechange = () => {
-      console.log(`[WebRTC] Connection with ${peerId} is now ${pc.connectionState}`)
-      if (pc.connectionState === 'failed') {
-        setMediaError('Video connection failed. Check your network and rejoin the room; some networks require a working TURN relay.')
-        pc.restartIce?.()
-      }
-    }
-
-    peersRef.current.set(peerId, pc)
-    // Register placeholder tile so UI displays connection progress
-    setRemotePeers((prev) => {
-      if (prev.has(peerId)) return prev
-      return new Map(prev).set(peerId, { stream: null, name: peerName })
-    })
-
-    return pc
-  }
+    clearPeerConnections(false)
+  }, [clearPeerConnections])
 
   // ── Join / leave ────────────────────────────────────────────────────────────
+
+  async function startPreview(videoId = cameraId, audioId = microphoneId) {
+    if (previewBusy) return
+    const epoch = ++previewEpochRef.current
+    setPreviewBusy(true)
+    setMediaError('')
+    try {
+      const { stream, availability } = await acquireMedia(navigator.mediaDevices, videoId, audioId)
+      if (previewEpochRef.current !== epoch) {
+        stream?.getTracks().forEach((track) => track.stop())
+        return
+      }
+      setMediaError(mediaNotice(availability, true))
+      if (!stream) return
+      stream.getAudioTracks().forEach((track) => { track.enabled = !muted })
+      stream.getVideoTracks().forEach((track) => { track.enabled = !cameraOff })
+      streamRef.current?.getTracks().forEach((track) => track.stop())
+      streamRef.current = stream
+      setLocalStream(stream)
+      try { setDevices(await navigator.mediaDevices.enumerateDevices()) } catch { setDevices([]) }
+    } catch {
+      setMediaError('Preview unavailable. Check camera and microphone permissions, or join without a preview.')
+    } finally {
+      setPreviewBusy(false)
+    }
+  }
 
   function joinRoom(event: React.FormEvent) {
     event.preventDefault()
@@ -398,6 +158,7 @@ export default function Page() {
     setRoom(cleanRoom)
     setJoined(true)
     setStatus('connecting')
+    setCallPhase('joining')
 
     const socket = io({ transports: ['websocket', 'polling'] })
     socketRef.current = socket
@@ -407,30 +168,20 @@ export default function Page() {
     streamReadyRef.current = new Promise((res) => { streamResolve = res })
     setMediaError('')
     const mediaDevices = navigator.mediaDevices
-    if (!mediaDevices?.getUserMedia) {
-      setMediaError('Camera access is unavailable. Open this site over HTTPS (or localhost) in a supported browser.')
-      streamResolve(null)
+    if (streamRef.current) {
+      streamResolve(streamRef.current)
     } else {
       void (async () => {
-        let stream: MediaStream | null = null
-        try {
-          stream = await mediaDevices.getUserMedia({ video: true, audio: true })
-        } catch (err) {
-          console.warn('Camera and microphone access failed:', err)
-          // A missing or blocked microphone should not prevent camera video.
-          try {
-            stream = await mediaDevices.getUserMedia({ video: true, audio: false })
-            setMediaError('Microphone unavailable. Camera video is still enabled.')
-          } catch (cameraErr) {
-            console.warn('Camera access failed:', cameraErr)
-            setMediaError('Camera unavailable. Check browser permissions and that another app is not using it, then rejoin.')
-          }
-        }
+        const { stream, availability } = await acquireMedia(mediaDevices)
         if (socketRef.current !== socket) {
           stream?.getTracks().forEach((track) => track.stop())
           streamResolve(null)
           return
         }
+        const notice = mediaNotice(availability, false)
+        if (notice) setMediaError(notice)
+        stream?.getAudioTracks().forEach((track) => { track.enabled = !muted })
+        stream?.getVideoTracks().forEach((track) => { track.enabled = !cameraOff })
         streamRef.current = stream
         setLocalStream(stream)
         streamResolve(stream)
@@ -447,10 +198,23 @@ export default function Page() {
     } else {
       socket.on('connect', onConnected)
     }
-    socket.on('connect_error', () => setStatus('offline'))
+    socket.on('disconnect', () => {
+      connectionEpochRef.current += 1
+      presentPeersRef.current.clear()
+      setStatus('connecting')
+      setCallPhase('reconnecting')
+      clearPeerConnections()
+      setMediaError('Connection interrupted. Trying to reconnect…')
+    })
+    socket.on('connect_error', () => {
+      setStatus('offline')
+      setCallPhase('reconnecting')
+      setMediaError('Unable to reach Relay. Check your connection; we will keep trying.')
+    })
     socket.on('room-error', (message: string) => {
       setMediaError(message)
       setStatus('offline')
+      setCallPhase('ended')
     })
 
     // ── Chat ──
@@ -466,33 +230,41 @@ export default function Page() {
 
     // ── Peers already present in the room ──
     socket.on('existing-peers', async (peers: Array<{ peerId: string; name: string }>, iceServers: RTCIceServer[]) => {
+      setCallPhase(peers.length ? 'connecting' : 'waiting')
+      const epoch = connectionEpochRef.current
+      peers.forEach(({ peerId }) => presentPeersRef.current.add(peerId))
+      setMediaError((current) => current === 'Reconnecting…' || current.startsWith('Connection interrupted.') || current.startsWith('Unable to reach Relay.') ? '' : current)
       if (Array.isArray(iceServers)) {
         iceServersRef.current = iceServers
-        if (!iceServers.some((server) => (Array.isArray(server.urls) ? server.urls : [server.urls]).some((url) => /^turns?:/.test(url)))) {
-          setMediaError('ExpressTURN is not configured on the server. Calls across different networks may fail.')
-        }
+        setTurnWarning(iceServers.some((server) => (Array.isArray(server.urls) ? server.urls : [server.urls]).some((url) => /^turns?:/.test(url)))
+          ? '' : 'TURN is not configured on the server. Calls across different networks may fail.')
       }
-      console.log('[WebRTC] Existing peers in room:', peers)
+      if (process.env.NODE_ENV !== 'production') console.debug('[WebRTC] Room joined')
       await streamReadyRef.current
       for (const { peerId, name: peerName } of peers) {
-        createPeerConnection(peerId, peerName)
+        if (socketRef.current === socket && socket.connected && connectionEpochRef.current === epoch && presentPeersRef.current.has(peerId)) createPeerConnection(peerId, peerName)
       }
     })
 
     // ── A new peer entered the room after us → we send offer ──
     socket.on('peer-joined', async ({ peerId, name: peerName }: { peerId: string; name: string }) => {
-      console.log('[WebRTC] New peer joined:', peerId, peerName)
+      setCallPhase('connecting')
+      if (process.env.NODE_ENV !== 'production') console.debug('[WebRTC] Peer joined')
+      const epoch = connectionEpochRef.current
+      presentPeersRef.current.add(peerId)
       await streamReadyRef.current
-      const pc = createPeerConnection(peerId, peerName)
+      if (socketRef.current !== socket || !socket.connected || connectionEpochRef.current !== epoch || !presentPeersRef.current.has(peerId)) return
+      const pc = createPeerConnection(peerId, peerName, true)
       try {
         const offer = await pc.createOffer({
           offerToReceiveAudio: true,
           offerToReceiveVideo: true,
         })
         await pc.setLocalDescription(offer)
-        socket.emit('webrtc-offer', { targetId: peerId, offer, name: cleanName })
-      } catch (err) {
-        console.error('[WebRTC] Failed to create offer:', err)
+        if (peersRef.current.get(peerId) === pc) socket.emit('webrtc-offer', { targetId: peerId, offer, name: cleanName })
+      } catch {
+        console.error('[WebRTC] Failed to create offer')
+        setMediaError('Could not start the call. Retry the connection.')
       }
     })
 
@@ -500,58 +272,57 @@ export default function Page() {
     socket.on('webrtc-offer', async ({
       peerId, offer, name: peerName,
     }: { peerId: string; offer: RTCSessionDescriptionInit; name: string }) => {
-      console.log('[WebRTC] Handling offer from:', peerId)
+      if (process.env.NODE_ENV !== 'production') console.debug('[WebRTC] Handling offer')
+      const epoch = connectionEpochRef.current
       await streamReadyRef.current
+      if (socketRef.current !== socket || !socket.connected || connectionEpochRef.current !== epoch || !presentPeersRef.current.has(peerId)) return
       const pc = createPeerConnection(peerId, peerName ?? 'Peer')
       try {
         await pc.setRemoteDescription(new RTCSessionDescription(offer))
-        await drainCandidateQueue(peerId, pc)
+        await candidateQueue(peerId).setRemoteDescription(offer.sdp || '')
         const answer = await pc.createAnswer()
         await pc.setLocalDescription(answer)
-        socket.emit('webrtc-answer', { targetId: peerId, answer })
-      } catch (err) {
-        console.error('[WebRTC] Failed to handle offer:', err)
+        if (peersRef.current.get(peerId) === pc) socket.emit('webrtc-answer', { targetId: peerId, answer })
+      } catch {
+        console.error('[WebRTC] Failed to handle offer')
+        setMediaError('Could not establish the call. Retry the connection.')
       }
     })
 
     // ── We received an answer → set remote, drain ICE ──
     socket.on('webrtc-answer', async ({ peerId, answer }: { peerId: string; answer: RTCSessionDescriptionInit }) => {
-      console.log('[WebRTC] Handling answer from:', peerId)
+      if (process.env.NODE_ENV !== 'production') console.debug('[WebRTC] Handling answer')
       const pc = peersRef.current.get(peerId)
       if (pc) {
         try {
           await pc.setRemoteDescription(new RTCSessionDescription(answer))
-          await drainCandidateQueue(peerId, pc)
-        } catch (err) {
-          console.error('[WebRTC] Failed to set remote answer:', err)
+          await candidateQueue(peerId).setRemoteDescription(answer.sdp || '')
+        } catch {
+          console.error('[WebRTC] Failed to set remote answer')
+          setMediaError('Could not establish the call. Retry the connection.')
         }
       }
     })
 
     // ── Trickle ICE candidates (with queueing if remoteDescription not ready) ──
     socket.on('webrtc-ice', async ({ peerId, candidate }: { peerId: string; candidate: RTCIceCandidateInit }) => {
-      const pc = peersRef.current.get(peerId)
-      if (pc && pc.remoteDescription && pc.remoteDescription.type) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(candidate))
-        } catch (err) {
-          console.warn('[WebRTC] Error adding ICE candidate:', err)
-        }
-      } else {
-        const queue = candidateQueueRef.current.get(peerId) || []
-        queue.push(candidate)
-        candidateQueueRef.current.set(peerId, queue)
-      }
+      // Empty candidates mark the end of gathering and aren't needed for trickle ICE.
+      if (!candidate?.candidate || !presentPeersRef.current.has(peerId)) return
+      await candidateQueue(peerId).add(candidate)
     })
 
     // ── Peer left ──
     socket.on('peer-left', ({ peerId }: { peerId: string }) => {
-      candidateQueueRef.current.delete(peerId)
+      setCallPhase('waiting')
+      presentPeersRef.current.delete(peerId)
       removePeer(peerId)
     })
   }
 
   function leaveRoom() {
+    previewEpochRef.current += 1
+    connectionEpochRef.current += 1
+    presentPeersRef.current.clear()
     socketRef.current?.disconnect()
     socketRef.current = null
     screenRef.current?.getTracks().forEach((t) => t.stop())
@@ -561,22 +332,28 @@ export default function Page() {
     audioMixRef.current = null
     streamRef.current?.getTracks().forEach((t) => t.stop())
     streamRef.current = null
-    peersRef.current.forEach((pc) => pc.close())
-    peersRef.current.clear()
-    candidateQueueRef.current.clear()
-    peerStreamsRef.current.clear()
-    setRemotePeers(new Map())
+    clearPeerConnections()
     setLocalStream(null)
     setSharing(false)
     setShareError('')
     setMediaError('')
+    setTurnWarning('')
     setShareAudioNotice('')
     setMuted(false)
     setCameraOff(false)
     setIsSwapped(false)
     setJoined(false)
     setStatus('offline')
+    setCallPhase('ended')
     setMessages([])
+  }
+
+  function retryConnection() {
+    const socket = socketRef.current
+    if (!socket) return
+    setMediaError('Reconnecting…')
+    socket.disconnect()
+    socket.connect()
   }
 
   // ── Chat send ────────────────────────────────────────────────────────────────
@@ -584,12 +361,20 @@ export default function Page() {
   async function sendMessage(event: React.FormEvent) {
     event.preventDefault()
     const text = draft.trim()
-    if (!text || !socketRef.current) return
-    const ciphertext = await encryptMessage(room, text)
-    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    socketRef.current.emit('chat-message', { ciphertext, author: name || 'Guest' })
-    setMessages((curr) => [...curr, { id: crypto.randomUUID(), author: 'You', text, mine: true, time }])
-    setDraft('')
+    if (!text) return
+    if (!socketRef.current?.connected || remotePeers.size === 0) {
+      setMediaError('Message not sent. Wait for your partner to connect and try again.')
+      return
+    }
+    try {
+      const ciphertext = await encryptMessage(room, text)
+      const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      socketRef.current.emit('chat-message', { ciphertext })
+      setMessages((curr) => [...curr, { id: crypto.randomUUID(), author: 'You', text, mine: true, time }])
+      setDraft('')
+    } catch {
+      setMediaError('Message could not be encrypted. Please try again.')
+    }
   }
 
   // ── Media controls ───────────────────────────────────────────────────────────
@@ -687,11 +472,12 @@ export default function Page() {
   async function copyInvite() {
     if (!inviteUrl) return
     try {
-      await navigator.clipboard?.writeText(inviteUrl)
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable')
+      await navigator.clipboard.writeText(inviteUrl)
       setCopied(true)
       setTimeout(() => setCopied(false), 2200)
-    } catch (err) {
-      console.error('Failed to copy to clipboard', err)
+    } catch {
+      setMediaError('Could not copy the invite link. Select and copy it manually.')
     }
   }
 
@@ -701,66 +487,80 @@ export default function Page() {
   // ─── Landing page ─────────────────────────────────────────────────────────────
 
   if (!joined) return (
-    <main className="min-h-screen bg-[#0a0d12] px-6 py-7 text-white">
+    <main className="relay-landing min-h-screen bg-[#0a0d12] px-4 py-5 text-white sm:px-6 sm:py-7">
       <div className="mx-auto flex min-h-[calc(100vh-56px)] max-w-6xl flex-col">
         <header className="flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className="grid size-9 place-items-center rounded-xl bg-[#c7f36b] text-[#0a0d12]">
-              <Video className="size-5" />
+            <div className="relative size-9 overflow-hidden rounded-xl bg-black">
+              <Image src="/logo.png" alt="" width={1536} height={1024} className="absolute max-w-none w-[150px] left-1/2 top-1/2 -translate-x-1/2 -translate-y-[44%]" />
             </div>
-            <b className="text-lg">relay<span className="text-[#c7f36b]">.</span></b>
+            <b className="text-lg">relay<span className="text-[#f5f3ef]">.</span></b>
           </div>
-          <span className="hidden items-center gap-2 text-xs text-[#8d96a3] sm:flex">
-            <ShieldCheck className="size-4 text-[#c7f36b]" /> No account required.
-          </span>
+          <button type="button" onClick={toggleTheme} className="rounded-lg border border-white/20 px-3 py-2 text-sm" aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
         </header>
 
-        <section className="grid flex-1 items-center gap-16 py-14 lg:grid-cols-[1fr_420px]">
-          <div>
-            <div className="mb-7 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[.03] px-3 py-1.5 text-xs text-[#aab3bf]">
-              <span className="size-1.5 rounded-full bg-[#c7f36b]" /> Private rooms, built for humans
+        <section className="grid min-w-0 flex-1 items-center gap-10 py-10 sm:gap-16 sm:py-14 lg:grid-cols-[minmax(0,1fr)_420px]">
+          <div className="min-w-0">
+            <div className="relay-intro-badge mb-7 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[.03] px-3 py-1.5 text-xs text-[#aab3bf]">
+              <span className="size-1.5 rounded-full bg-[#f5f3ef]" /> Private rooms, built for humans
             </div>
             <h1 className="text-5xl font-semibold leading-none tracking-[-.05em] sm:text-7xl">
-              Talk face to face.<br />
-              <span className="text-[#c7f36b]">Nothing else.</span>
+              Connection,<br />
+              <span className="text-[#f5f3ef]">uninterrupted.</span>
             </h1>
             <p className="mt-7 max-w-md leading-7 text-[#8d96a3]">
               Peer-to-peer video and encrypted chat. Share a link, join the room, and get to work.
             </p>
             <div className="mt-10 flex gap-6 text-sm text-[#aab3bf]">
-              <span className="flex items-center gap-2"><Wifi className="size-4 text-[#c7f36b]" /> Peer-to-peer</span>
-              <span className="flex items-center gap-2"><LockKeyhole className="size-4 text-[#c7f36b]" /> Encrypted</span>
+              <span className="flex items-center gap-2"><Wifi className="size-4 text-[#f5f3ef]" /> Peer-to-peer</span>
+              <span className="flex items-center gap-2"><LockKeyhole className="size-4 text-[#f5f3ef]" /> Encrypted</span>
             </div>
           </div>
 
-          <form onSubmit={joinRoom} className="rounded-3xl border border-white/10 bg-[#11161d] p-8 shadow-2xl">
+          <form onSubmit={joinRoom} className="min-w-0 rounded-3xl border border-white/10 bg-[#11161d] p-5 shadow-2xl sm:p-8">
             <div className="flex items-center justify-between">
-              <p className="text-xs uppercase tracking-[.18em] text-[#c7f36b]">Start a call</p>
+              <p className="text-xs uppercase tracking-[.18em] text-[#f5f3ef]">Start a call</p>
               {isFromInvite && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-[#c7f36b]/15 px-2.5 py-0.5 text-[11px] font-medium text-[#c7f36b]">
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#f5f3ef]/15 px-2.5 py-0.5 text-[11px] font-medium text-[#f5f3ef]">
                   <Check className="size-3" /> Invite link loaded
                 </span>
               )}
             </div>
             <h2 className="mt-3 text-2xl font-semibold">Your room is ready.</h2>
 
+            <div className="mt-5 h-40 overflow-hidden rounded-xl bg-[#131920]">
+              {localStream ? <LocalVideoView stream={localStream} cameraOff={cameraOff} name={name || 'Guest'} /> : (
+                <div className="flex h-full items-center justify-center text-sm text-[#aab3bf]">Preview your camera before joining</div>
+              )}
+            </div>
+            <div className="mt-3 flex flex-wrap gap-3 text-sm">
+              <button type="button" onClick={() => void startPreview()} disabled={previewBusy || !!localStream} className="rounded-lg border border-white/20 px-3 py-2 disabled:opacity-50">{previewBusy ? 'Starting…' : 'Start preview'}</button>
+              <button type="button" onClick={toggleMic} aria-pressed={muted} className="rounded-lg border border-white/20 px-3 py-2">{muted ? 'Unmute' : 'Mute'}</button>
+              <button type="button" onClick={toggleCamera} aria-pressed={cameraOff} className="rounded-lg border border-white/20 px-3 py-2">{cameraOff ? 'Turn camera on' : 'Turn camera off'}</button>
+            </div>
+            {mediaError && <p role="status" className="mt-3 text-sm text-amber-300">{mediaError}</p>}
+            {localStream && <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              <label className="text-xs">Camera<select value={cameraId} disabled={previewBusy} onChange={(event) => { const id = event.target.value; setCameraId(id); void startPreview(id, microphoneId) }} className="mt-1 w-full rounded-lg bg-[#0b0f14] p-2 text-sm text-white"><option value="">Default camera</option>{devices.filter((device) => device.kind === 'videoinput').map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `Camera ${index + 1}`}</option>)}</select></label>
+              <label className="text-xs">Microphone<select value={microphoneId} disabled={previewBusy} onChange={(event) => { const id = event.target.value; setMicrophoneId(id); void startPreview(cameraId, id) }} className="mt-1 w-full rounded-lg bg-[#0b0f14] p-2 text-sm text-white"><option value="">Default microphone</option>{devices.filter((device) => device.kind === 'audioinput').map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `Microphone ${index + 1}`}</option>)}</select></label>
+            </div>}
+
             <label className="mt-6 block text-sm text-[#b8c0ca]" htmlFor="name">Your name</label>
             <input
               id="name"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="mt-2 h-12 w-full rounded-xl border border-white/10 bg-[#0b0f14] px-4 text-sm outline-none focus:border-[#c7f36b]"
+              className="mt-2 h-12 w-full rounded-xl border border-white/10 bg-[#0b0f14] px-4 text-sm outline-none focus:border-[#f5f3ef]"
               placeholder="e.g. Alex"
             />
 
-            <div className="mt-5 flex items-center justify-between">
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
               <label className="block text-sm text-[#b8c0ca]" htmlFor="room">
                 Room ID <span className="text-xs text-[#68727e]">(acts as encryption key)</span>
               </label>
               <button
                 type="button"
                 onClick={refreshRoomId}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#c7f36b] hover:underline"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#f5f3ef] hover:underline"
                 title="Generate new secure random ID"
               >
                 <RefreshCw className="size-3" /> New random ID
@@ -774,7 +574,7 @@ export default function Page() {
                 setRoom(e.target.value.replace(/[^a-zA-Z0-9-]/g, '').toLowerCase())
                 setIsFromInvite(false)
               }}
-              className="mt-2 h-12 w-full rounded-xl border border-white/10 bg-[#0b0f14] px-4 font-mono text-sm tracking-wide text-[#c7f36b] outline-none focus:border-[#c7f36b]"
+              className="mt-2 h-12 w-full rounded-xl border border-white/10 bg-[#0b0f14] px-4 font-mono text-sm tracking-wide text-[#f5f3ef] outline-none focus:border-[#f5f3ef]"
               placeholder="e.g. 7k3w-8mpq-94zb-x12f"
             />
 
@@ -786,11 +586,11 @@ export default function Page() {
                   type="button"
                   onClick={copyInvite}
                   disabled={!mounted || !inviteUrl}
-                  className="inline-flex items-center gap-1 font-medium text-[#c7f36b] hover:underline disabled:opacity-50"
+                  className="inline-flex items-center gap-1 font-medium text-[#f5f3ef] hover:underline disabled:opacity-50"
                 >
                   {copied ? (
                     <>
-                      <Check className="size-3 text-[#c7f36b]" /> Copied!
+                      <Check className="size-3 text-[#f5f3ef]" /> Copied!
                     </>
                   ) : (
                     <>
@@ -804,7 +604,7 @@ export default function Page() {
               </div>
             </div>
 
-            <button className="mt-6 h-12 w-full rounded-xl bg-[#c7f36b] font-semibold text-[#0a0d12] transition-colors hover:bg-[#d7ff83]">
+            <button disabled={previewBusy} className="mt-6 h-12 w-full rounded-xl bg-[#f5f3ef] font-semibold text-[#0a0d12] transition-colors hover:bg-[#ffffff] disabled:opacity-50">
               Join room <span aria-hidden>→</span>
             </button>
             <p className="mt-4 text-center text-xs text-[#68727e]">
@@ -819,37 +619,38 @@ export default function Page() {
   // ─── In-call page ─────────────────────────────────────────────────────────────
 
   return (
-    <main className="min-h-screen bg-[#090c10] text-white">
+    <main className="relay-call min-h-screen bg-[#090c10] text-white">
       <header className="flex h-16 items-center justify-between border-b border-white/10 px-5 sm:px-8">
         <div className="flex items-center gap-3">
-          <div className="grid size-8 place-items-center rounded-lg bg-[#c7f36b] text-[#0a0d12]">
-            <Video className="size-4" />
+          <div className="relative size-8 overflow-hidden rounded-lg bg-black">
+            <Image src="/logo.png" alt="" width={1536} height={1024} className="absolute max-w-none w-[134px] left-1/2 top-1/2 -translate-x-1/2 -translate-y-[44%]" />
           </div>
-          <b>relay<span className="text-[#c7f36b]">.</span></b>
-          <span suppressHydrationWarning className="rounded-md bg-white/[.05] px-2.5 py-1 font-mono text-xs text-[#9ca6b3]">{room}</span>
+          <b>relay<span className="text-[#f5f3ef]">.</span></b>
+          <span suppressHydrationWarning className="hidden rounded-md bg-white/[.05] px-2.5 py-1 font-mono text-xs text-[#9ca6b3] sm:block">{room}</span>
         </div>
 
         <div className="flex items-center gap-3">
+          <button type="button" onClick={toggleTheme} className="rounded-lg border border-white/20 px-3 py-2 text-xs" aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}>{theme === 'dark' ? 'Light' : 'Dark'}</button>
           {remoteCount > 0 && (
             <span className="hidden items-center gap-1.5 text-xs text-[#8d96a3] sm:flex">
-              <Users className="size-4 text-[#c7f36b]" />{remoteCount + 1} in call
+              <Users className="size-4 text-[#f5f3ef]" />{remoteCount + 1} in call
             </span>
           )}
           <span className="hidden items-center gap-2 text-xs text-[#8d96a3] sm:flex">
-            <span className={`size-1.5 rounded-full ${status === 'connected' ? 'bg-[#c7f36b]' : 'bg-amber-400'}`} />
-            {status === 'connected' ? 'Connected' : 'Local preview'}
+            <span className={`size-1.5 rounded-full ${status === 'connected' ? 'bg-[#f5f3ef]' : 'bg-amber-400'}`} />
+            {status === 'connected' ? `Signaling connected · ${callPhase}` : status === 'connecting' ? 'Signaling reconnecting' : 'Signaling offline'}
           </span>
           <button
             onClick={copyInvite}
             className={`rounded-lg border px-3 py-2 text-xs transition-colors ${
               copied
-                ? 'border-[#c7f36b] bg-[#c7f36b]/10 text-[#c7f36b]'
+                ? 'border-[#f5f3ef] bg-[#f5f3ef]/10 text-[#f5f3ef]'
                 : 'border-white/10 text-[#b8c0ca] hover:bg-white/[.05]'
             }`}
           >
             {copied ? (
               <>
-                <Check className="mr-1.5 inline size-3.5 text-[#c7f36b]" />
+                <Check className="mr-1.5 inline size-3.5 text-[#f5f3ef]" />
                 Copied!
               </>
             ) : (
@@ -862,7 +663,7 @@ export default function Page() {
         </div>
       </header>
 
-      <section className="mx-auto grid h-[calc(100vh-64px)] max-w-[1440px] gap-3 p-3 sm:p-4 lg:grid-cols-[1fr_360px] overflow-hidden">
+      <section className="relative mx-auto grid h-[calc(100dvh-64px)] min-h-[280px] max-w-[1440px] gap-3 p-2 sm:p-4 lg:grid-cols-[minmax(0,1fr)_360px]">
 
         {/* ── Video stage ── */}
         <div className="relative h-full w-full overflow-hidden rounded-2xl border border-white/10 bg-[#131920]">
@@ -872,7 +673,7 @@ export default function Page() {
               <LocalVideoView stream={localStream} cameraOff={cameraOff && !sharing} name={name} />
               <div className="absolute top-4 right-4 z-10 inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/60 backdrop-blur-md px-3.5 py-1.5 text-xs text-[#aab3bf]">
                 <span className="size-2 rounded-full bg-amber-400 animate-pulse" />
-                Waiting for partner to join...
+                {callPhase === 'waiting' ? 'Waiting for your partner…' : callPhase === 'ended' ? 'Could not join the room' : callPhase === 'reconnecting' ? 'Reconnecting…' : 'Joining room…'}
               </div>
             </>
           ) : layout === 'pip' ? (
@@ -892,7 +693,7 @@ export default function Page() {
                 type="button"
                 onClick={() => setIsSwapped((s) => !s)}
                 title="Click to swap main and corner view"
-                className="group absolute top-4 right-4 z-20 w-36 h-48 sm:w-56 sm:h-38 md:w-64 md:h-44 rounded-2xl overflow-hidden border-2 border-white/20 shadow-2xl bg-[#0b0f14] transition-all duration-200 hover:scale-[1.03] hover:border-[#c7f36b]/80 text-left focus:outline-none"
+                className="group absolute top-3 right-3 z-20 h-28 w-24 sm:h-38 sm:w-56 md:h-44 md:w-64 rounded-2xl overflow-hidden border-2 border-white/20 shadow-2xl bg-[#0b0f14] transition-all duration-200 hover:scale-[1.03] hover:border-[#f5f3ef]/80 text-left focus:outline-none"
               >
                 {!isSwapped ? (
                   <LocalVideoView stream={localStream} cameraOff={cameraOff && !sharing} name={name} isSmall />
@@ -901,7 +702,7 @@ export default function Page() {
                 )}
                 {/* Hover overlay hint */}
                 <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-1.5 text-xs font-medium text-white">
-                  <ArrowLeftRight className="size-3.5 text-[#c7f36b]" /> Click to swap
+                  <ArrowLeftRight className="size-3.5 text-[#f5f3ef]" /> Click to swap
                 </div>
               </button>
             </>
@@ -917,9 +718,10 @@ export default function Page() {
             </div>
           )}
 
-          {(shareError || shareAudioNotice || mediaError) && <p role="status" className="absolute bottom-24 left-1/2 z-30 w-max max-w-[90%] -translate-x-1/2 rounded-lg bg-[#0d1218] px-3 py-2 text-center text-xs text-white">{shareError || shareAudioNotice || mediaError}</p>}
+          {(shareError || shareAudioNotice || mediaError || turnWarning) && <p role="status" className="absolute bottom-24 left-1/2 z-30 w-max max-w-[90%] -translate-x-1/2 rounded-lg bg-[#0d1218] px-3 py-2 text-center text-xs text-white">{[shareError || shareAudioNotice || mediaError, turnWarning].filter(Boolean).join(' ')}</p>}
+          {mediaError && (callPhase === 'ended' || callPhase === 'reconnecting' || mediaError.includes('Retry the connection') || mediaError.startsWith('Message not sent.')) && <button type="button" onClick={retryConnection} className="absolute bottom-36 left-1/2 z-30 -translate-x-1/2 rounded-lg border border-white/30 bg-[#111] px-3 py-2 text-xs text-white">Retry connection</button>}
           {/* Floating Call Control Bar (Universal bottom overlay) */}
-          <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 sm:gap-3 bg-[#0d1218]/90 backdrop-blur-md px-4 sm:px-6 py-2.5 sm:py-3 rounded-full border border-white/15 shadow-2xl">
+          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 flex max-w-[calc(100%-1rem)] items-center gap-1 overflow-x-auto bg-[#0d1218]/90 px-2 py-2 sm:gap-3 sm:px-6 sm:py-3 backdrop-blur-md rounded-full border border-white/15 shadow-2xl [&>button]:shrink-0">
             {/* Mic Toggle */}
             <button
               onClick={toggleMic}
@@ -952,7 +754,7 @@ export default function Page() {
               onClick={() => void toggleScreenShare()}
               aria-label={sharing ? 'Stop sharing screen' : 'Share screen'}
               title={sharing ? 'Stop sharing screen' : 'Share screen'}
-              className={`grid size-11 place-items-center rounded-full transition-colors ${sharing ? 'bg-[#c7f36b] text-[#0a0d12]' : 'bg-white/10 text-white hover:bg-white/20'}`}
+              className={`grid size-11 place-items-center rounded-full transition-colors ${sharing ? 'bg-[#f5f3ef] text-[#0a0d12]' : 'bg-white/10 text-white hover:bg-white/20'}`}
             >
               {sharing ? <MonitorX className="size-5" /> : <MonitorUp className="size-5" />}
             </button>
@@ -993,91 +795,7 @@ export default function Page() {
           </div>
         </div>
 
-        {/* ── Chat panel ── */}
-        <aside className={`flex h-full flex-col rounded-2xl border border-white/10 bg-[#11161d] overflow-hidden ${chatOpen ? '' : 'hidden lg:flex'}`}>
-          <div className="flex items-center justify-between border-b border-white/10 px-4 py-3.5 bg-[#0e1319]">
-            <div>
-              <div className="flex items-center gap-2">
-                <h2 className="font-semibold text-sm">Room Chat</h2>
-                <span className="rounded-full bg-[#c7f36b]/15 px-2 py-0.5 text-[10px] font-medium text-[#c7f36b]">Encrypted</span>
-              </div>
-              <p className="mt-0.5 flex items-center gap-1 text-[11px] text-[#82909f]">
-                <LockKeyhole className="size-3 text-[#c7f36b]" /> AES-GCM Encrypted
-              </p>
-            </div>
-            <button
-              onClick={() => setChatOpen(false)}
-              className="rounded-lg p-1.5 text-[#8d96a3] hover:bg-white/5 hover:text-white transition-colors"
-              aria-label="Close chat"
-            >
-              ×
-            </button>
-          </div>
-
-          {/* Scrollable messages container */}
-          <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3.5 custom-scrollbar">
-            {messages.length === 0 ? (
-              <div className="flex h-full flex-col items-center justify-center text-center text-sm text-[#68727e] p-4">
-                <div className="grid size-12 place-items-center rounded-2xl bg-white/[0.03] border border-white/5 mb-3">
-                  <MessageCircle className="size-6 text-[#c7f36b]" />
-                </div>
-                <p className="font-medium text-[#c7f36b]">Encrypted Room Chat</p>
-                <p className="mt-1 text-xs max-w-[210px] text-[#8d96a3]">
-                  Messages are encrypted with the room ID. Anyone with the room ID can read them.
-                </p>
-              </div>
-            ) : (
-              messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex flex-col ${msg.mine ? 'items-end' : 'items-start'}`}
-                >
-                  <div className="flex items-baseline gap-1.5 px-1 mb-1 text-[11px] text-[#82909f]">
-                    <span className="font-medium">{msg.author}</span>
-                    <span className="text-[10px] opacity-75">{msg.time}</span>
-                  </div>
-                  <div
-                    className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-sm break-words whitespace-pre-wrap leading-relaxed shadow-sm ${
-                      msg.mine
-                        ? 'bg-[#c7f36b] text-[#0a0d12] rounded-br-xs font-normal font-sans'
-                        : 'bg-white/[.08] text-white rounded-bl-xs border border-white/5'
-                    }`}
-                  >
-                    {msg.text}
-                  </div>
-                </div>
-              ))
-            )}
-            <div ref={messagesEndRef} />
-          </div>
-
-          {/* Chat input form */}
-          <form onSubmit={sendMessage} className="flex items-center gap-2 border-t border-white/10 p-3 bg-[#0e1319]">
-            <input
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              placeholder="Type an encrypted message..."
-              className="min-w-0 flex-1 rounded-xl border border-white/10 bg-[#0b0f14] px-3.5 py-2.5 text-sm text-white placeholder-[#586370] outline-none transition-colors focus:border-[#c7f36b]"
-            />
-            <button
-              type="submit"
-              disabled={!draft.trim()}
-              aria-label="Send message"
-              className="grid size-10 place-items-center rounded-xl bg-[#c7f36b] text-[#0a0d12] disabled:opacity-40 disabled:cursor-not-allowed transition-all hover:bg-[#d7ff83] active:scale-95"
-            >
-              <Send className="size-4" />
-            </button>
-          </form>
-        </aside>
-
-        {/* Mobile chat toggle */}
-        <button
-          onClick={() => setChatOpen(true)}
-          className="fixed bottom-5 right-5 grid size-12 place-items-center rounded-full bg-[#c7f36b] text-[#0a0d12] lg:hidden"
-          aria-label="Open chat"
-        >
-          <MessageCircle />
-        </button>
+        <ChatPanel open={chatOpen} onOpenChange={setChatOpen} messages={messages} draft={draft} setDraft={setDraft} onSubmit={sendMessage} />
       </section>
     </main>
   )

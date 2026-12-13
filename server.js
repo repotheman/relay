@@ -1,28 +1,12 @@
 const { createServer } = require('node:http')
-const { createHmac, randomBytes } = require('node:crypto')
 const next = require('next')
 const { Server } = require('socket.io')
+const { iceConfiguration } = require('./lib/turn.cjs')
 
 const dev = process.env.NODE_ENV !== 'production' && !process.argv.includes('--production')
-const app = next({ dev })
+const app = next({ dev, ...(process.env.RELAY_TEST_WEBPACK === '1' ? { webpack: true } : {}) })
 const handle = app.getRequestHandler()
 const port = Number(process.env.PORT) || 3000
-
-function iceConfiguration() {
-  const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }]
-  const urls = (process.env.EXPRESSTURN_URLS || 'turn:free.expressturn.com:3478')
-    .split(',').map((url) => url.trim()).filter((url) => /^turns?:/i.test(url))
-  const secret = process.env.EXPRESSTURN_SECRET
-  if (secret && urls.length) {
-    const username = `${Math.floor(Date.now() / 1000) + 3600}:${randomBytes(12).toString('hex')}`
-    const credential = createHmac('sha1', secret).update(username).digest('base64')
-    iceServers.push({ urls, username, credential })
-  } else if (process.env.EXPRESSTURN_USERNAME && process.env.EXPRESSTURN_PASSWORD && urls.length) {
-    // Static client credentials are visible to participants. Prefer a shared secret.
-    iceServers.push({ urls, username: process.env.EXPRESSTURN_USERNAME, credential: process.env.EXPRESSTURN_PASSWORD })
-  }
-  return iceServers
-}
 
 app.prepare().then(() => {
   const httpServer = createServer((req, res) => handle(req, res))

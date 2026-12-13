@@ -3,13 +3,10 @@ const nextConfig = {
   experimental: {
     agentUpgrade: 'security',
   },
-  typescript: {
-    ignoreBuildErrors: true,
-  },
   images: {
     unoptimized: true,
   },
-  allowedDevOrigins: ['0919-27-100-12-218.ngrok-free.app'],
+  allowedDevOrigins: ['ffdf-27-100-12-221.ngrok-free.app'],
 }
 
 export default nextConfig
