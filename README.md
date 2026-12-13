@@ -25,3 +25,16 @@ Without configured TURN credentials, direct connections can still work, but call
 ## Privacy
 
 Anyone with the room link can join until the two-person room is full. Share it privately and use the generated room ID. Video and audio are encrypted by WebRTC, but the app does not independently verify the other participant's identity. The server knows the room ID and can therefore derive the chat key. Do not treat chat as protected from the server. TURN providers can observe connection metadata. HTTPS, a trusted server, and a properly configured reverse proxy are required for deployment. Do not use this project for sensitive communications without further security review.
+
+
+## License
+
+Relay is source-available software licensed under the PolyForm Noncommercial License 1.0.0.
+
+Personal, educational, research and other permitted noncommercial uses are allowed under the terms of the LICENSE file.
+
+Commercial use requires a separate written license from the copyright holder.
+
+No trademark rights to the Relay name, logo or brand identity are granted under the software license.
+
+Copyright © 2026 Ripudaman Singh Rathore.
