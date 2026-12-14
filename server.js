@@ -68,5 +68,5 @@ app.prepare().then(() => {
     })
   })
 
-  httpServer.listen(port, () => console.log(`relay running on http://localhost:${port}`))
+  httpServer.listen(port, () => console.log(`Relay listening on port ${port}`))
 })

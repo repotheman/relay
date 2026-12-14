@@ -6,8 +6,8 @@ export const metadata: Metadata = {
   description: 'Simple, private video calls. No sign up required.',
   generator: 'v0.app',
   icons: {
-    icon: [{ url: '/logo.png', type: 'image/png' }],
-    apple: '/logo.png',
+    icon: [{ url: '/relay-mark.svg', type: 'image/svg+xml' }],
+    apple: '/relay-apple.png',
   },
 }
 

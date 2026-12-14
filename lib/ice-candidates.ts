@@ -1,3 +1,5 @@
+import { diagnostic } from './diagnostics'
+
 /** Serializes remote candidates and holds candidates for a future ICE restart. */
 export class IceCandidateQueue {
   private pending: RTCIceCandidateInit[] = []
@@ -36,7 +38,7 @@ export class IceCandidateQueue {
           deferred.push(candidate)
           continue
         }
-        try { await this.apply(candidate) } catch { console.warn('[WebRTC] Could not apply an ICE candidate') }
+        try { await this.apply(candidate) } catch { diagnostic('candidateFailed') }
       }
       this.pending.unshift(...deferred)
     })

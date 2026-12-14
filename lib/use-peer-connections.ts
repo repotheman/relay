@@ -2,9 +2,10 @@
 
 import { useCallback, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
 import type { Socket } from 'socket.io-client'
+import type { CallEvent } from '@/lib/call-state'
 import { IceCandidateQueue } from '@/lib/ice-candidates'
+import { diagnostic, mediaConnectionDiagnostic } from '@/lib/diagnostics'
 
-export type CallPhase = 'preparing' | 'joining' | 'waiting' | 'connecting' | 'connected' | 'reconnecting' | 'ended'
 export type RemotePeer = { stream: MediaStream | null; name: string }
 
 type Options = {
@@ -13,19 +14,22 @@ type Options = {
   streamRef: RefObject<MediaStream | null>
   screenRef: RefObject<MediaStream | null>
   audioMixRef: RefObject<{ context: AudioContext; track: MediaStreamTrack } | null>
-  setCallPhase: Dispatch<SetStateAction<CallPhase>>
+  dispatchCall: Dispatch<CallEvent>
   setMediaError: Dispatch<SetStateAction<string>>
 }
 
-export function usePeerConnections({ socketRef, iceServersRef, streamRef, screenRef, audioMixRef, setCallPhase, setMediaError }: Options) {
+export function usePeerConnections({ socketRef, iceServersRef, streamRef, screenRef, audioMixRef, dispatchCall, setMediaError }: Options) {
   const [remotePeers, setRemotePeers] = useState<Map<string, RemotePeer>>(new Map())
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map())
   const candidateQueueRef = useRef<Map<string, IceCandidateQueue>>(new Map())
   const peerStreamsRef = useRef<Map<string, MediaStream>>(new Map())
+  const peerCleanupRef = useRef<Map<string, () => void>>(new Map())
 
   // ── Peer helpers ────────────────────────────────────────────────────────────
 
   function removePeer(peerId: string) {
+    peerCleanupRef.current.get(peerId)?.()
+    peerCleanupRef.current.delete(peerId)
     peersRef.current.get(peerId)?.close()
     peersRef.current.delete(peerId)
     candidateQueueRef.current.get(peerId)?.close()
@@ -79,7 +83,7 @@ export function usePeerConnections({ socketRef, iceServersRef, streamRef, screen
     // the React state reference doesn't change on every track, which would
     // trigger useEffect → play() → AbortError loops.
     pc.ontrack = (event) => {
-      if (process.env.NODE_ENV !== 'production') console.debug('[WebRTC] Remote media track received')
+      diagnostic('remoteTrack')
 
       // Get or create one stable MediaStream for this peer
       let peerStream = peerStreamsRef.current.get(peerId)
@@ -108,6 +112,13 @@ export function usePeerConnections({ socketRef, iceServersRef, streamRef, screen
     let attemptedRestart = false
     let restartTimer: ReturnType<typeof setTimeout> | undefined
     let disconnectedTimer: ReturnType<typeof setTimeout> | undefined
+    peerCleanupRef.current.set(peerId, () => {
+      clearTimeout(restartTimer)
+      clearTimeout(disconnectedTimer)
+      pc.onconnectionstatechange = null
+      pc.onicecandidate = null
+      pc.ontrack = null
+    })
     function attemptRestart() {
       if (peersRef.current.get(peerId) !== pc || pc.connectionState === 'connected') return
       if (!initiator || !socketRef.current?.connected) {
@@ -139,22 +150,22 @@ export function usePeerConnections({ socketRef, iceServersRef, streamRef, screen
         clearTimeout(disconnectedTimer)
         return
       }
-      if (process.env.NODE_ENV !== 'production') console.debug('[WebRTC] Connection state:', pc.connectionState)
+      mediaConnectionDiagnostic(pc.connectionState)
       if (pc.connectionState === 'connected') {
         clearTimeout(restartTimer)
         clearTimeout(disconnectedTimer)
         attemptedRestart = false
-        setCallPhase('connected')
+        dispatchCall({ type: 'media-changed', status: 'connected' })
         setMediaError((current) => current.startsWith('Connection interrupted.') || current.startsWith('Video connection failed.') || current.startsWith('Could not restore the call.') ? '' : current)
       }
       if (pc.connectionState === 'disconnected') {
-        setCallPhase('reconnecting')
+        dispatchCall({ type: 'media-changed', status: 'reconnecting' })
         setMediaError('Connection interrupted. Trying to restore the call…')
         clearTimeout(disconnectedTimer)
         disconnectedTimer = setTimeout(attemptRestart, 5000)
       }
       if (pc.connectionState === 'failed') {
-        setCallPhase('reconnecting')
+        dispatchCall({ type: 'media-changed', status: 'reconnecting' })
         clearTimeout(disconnectedTimer)
         attemptRestart()
       }
@@ -175,6 +186,8 @@ export function usePeerConnections({ socketRef, iceServersRef, streamRef, screen
   }
 
   const clearPeerConnections = useCallback((updateState = true) => {
+    peerCleanupRef.current.forEach((cleanup) => cleanup())
+    peerCleanupRef.current.clear()
     peersRef.current.forEach((pc) => pc.close())
     peersRef.current.clear()
     candidateQueueRef.current.forEach((queue) => queue.close())

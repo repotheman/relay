@@ -12,12 +12,15 @@ test('room signaling is isolated and TURN credentials are short lived', { timeou
     env: { ...process.env, NODE_ENV: 'production', PORT: String(port), TURN_URLS: 'turn:turn.example.test:3478', TURN_SECRET: secret },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
+  let serverOutput = ''
+  server.stdout.on('data', (data) => { serverOutput += data.toString() })
+  server.stderr.on('data', (data) => { serverOutput += data.toString() })
   t.after(() => server.kill())
   await new Promise((resolve, reject) => {
     let errorOutput = ''
     server.stderr.on('data', (data) => { errorOutput += data.toString() })
     const timer = setTimeout(() => reject(new Error('Server did not start')), 60000)
-    server.stdout.on('data', (data) => { if (data.toString().includes('relay running')) { clearTimeout(timer); resolve() } })
+    server.stdout.on('data', (data) => { if (data.toString().includes('Relay listening')) { clearTimeout(timer); resolve() } })
     server.once('exit', (code) => { clearTimeout(timer); reject(new Error(`Server exited: ${code}: ${errorOutput}`)) })
   })
   const clients = Array.from({ length: 4 }, () => io(`http://localhost:${port}`, { transports: ['websocket'], forceNew: true }))
@@ -68,4 +71,15 @@ test('room signaling is isolated and TURN credentials are short lived', { timeou
   const [rejoinedPeers] = await join(clients[1], room)
   assert.equal(rejoinedPeers.length, 1)
   assert.equal(rejoinedPeers[0].peerId, clients[0].id)
+
+  const ciphertext = 'private-chat-ciphertext-marker'
+  const candidate = 'candidate:privacy-marker 1 udp 1 192.0.2.24 4567 typ host'
+  const receivedChat = once(clients[1], 'chat-message')
+  const receivedIce = once(clients[1], 'webrtc-ice')
+  clients[0].emit('chat-message', { ciphertext })
+  clients[0].emit('webrtc-ice', { targetId: clients[1].id, candidate: { candidate } })
+  await Promise.all([receivedChat, receivedIce])
+  for (const sensitive of [room, secret, turn.username, turn.credential, 'turn.example.test', 'authorized', ciphertext, candidate, '192.0.2.24']) {
+    assert.equal(serverOutput.includes(sensitive), false, 'server logs must not contain call or credential data')
+  }
 })

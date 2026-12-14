@@ -164,6 +164,8 @@
 }
 
 /* The video stage stays dark in either theme for readable media controls. */
+html[data-relay-theme='light'] { color-scheme: light; }
+html[data-relay-theme='dark'] { color-scheme: dark; }
 html[data-relay-theme='light'] .relay-landing,
 html[data-relay-theme='light'] .relay-call {
   background: #f5f3ef;
@@ -186,7 +188,11 @@ html[data-relay-theme='light'] .relay-call > header :is(b, span, button) {
 
 body { font-family: 'Inter', sans-serif; }
 h1, h2, h3, .relay-landing header b, .relay-call header b { font-family: 'Space Grotesk', sans-serif; }
-:focus-visible { outline: 2px solid #737373; outline-offset: 3px; }
+:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 5px #111;
+}
 
 html[data-relay-theme='light'] .relay-landing h1 span,
 html[data-relay-theme='light'] .relay-landing header b span,
@@ -194,8 +200,8 @@ html[data-relay-theme='light'] .relay-call header b span { color: #111; }
 html[data-relay-theme='light'] .relay-landing section > div:first-child :is(span, svg),
 html[data-relay-theme='light'] .relay-landing form > div[class*='bg-'] > div > span { color: #595959; }
 html[data-relay-theme='light'] .relay-intro-badge { color: #595959; border-color: #d4d4d4; }
-html[data-relay-theme='dark'] .relay-landing [class*='text-[#68727e]'],
-html[data-relay-theme='dark'] .relay-chat [class*='text-[#68727e]'] { color: #aab3bf; }
+html[data-relay-theme='dark'] .relay-landing [class*='text-[#737373]'],
+html[data-relay-theme='dark'] .relay-chat [class*='text-[#737373]'] { color: #b3b3b3; }
 html[data-relay-theme='light'] .relay-landing form > button[type='submit'],
 html[data-relay-theme='light'] .relay-landing form > button:not([type]) { background: #111; color: #fff; }
 html[data-relay-theme='light'] .relay-landing select { background: #f5f3ef; color: #111; border: 1px solid #d4d4d4; }
@@ -206,8 +212,11 @@ html[data-relay-theme='light'] .relay-chat > div:first-child,
 html[data-relay-theme='light'] .relay-chat > form { background: #f5f3ef; border-color: #d4d4d4; }
 html[data-relay-theme='light'] .relay-chat input { background: #fff; color: #111; border-color: #737373; }
 html[data-relay-theme='light'] .relay-chat h2 { color: #111; }
+html[data-relay-theme='light'] .relay-chat > div:first-child :is(button, svg) { color: #595959; }
 html[data-relay-theme='light'] .relay-chat p,
 html[data-relay-theme='light'] .relay-chat span { color: #595959; }
+html[data-relay-theme='light'] .relay-chat form button[type='submit'] { background: #111; color: #fff; }
+html[data-relay-theme='light'] .relay-chat .custom-scrollbar { scrollbar-color: #737373 transparent; }
 html[data-relay-theme='light'] .relay-chat div[class*='bg-white/'] { background: #f5f3ef; color: #111; border-color: #d4d4d4; }
 html[data-relay-theme='light'] .relay-landing form > div[class*='h-40'] { background: #111; }
 html[data-relay-theme='light'] .relay-landing form > div[class*='h-40'] span,

@@ -10,9 +10,13 @@ If a development server is already using the project build directory, `pnpm veri
 
 `server.js` hosts Next.js and Socket.IO signaling and enforces two-person rooms; `lib/turn.cjs` prepares STUN/TURN configuration. `app/page.tsx` coordinates the user flow, while `lib/use-peer-connections.ts` manages peer connections and recovery. `components/video-views.tsx` and `components/chat-panel.tsx` render call views, `lib/media-devices.ts` acquires available devices, `lib/ice-candidates.ts` buffers and serializes candidates, and `lib/room.ts` contains room-ID and chat encryption helpers. Media is exchanged using WebRTC; signaling and encrypted chat messages pass through the server. The app keeps room and participant state in memory, so a server restart disconnects calls.
 
+`lib/call-state.ts` derives the call phase from room membership and separate signaling and peer media connection statuses. Media status describes the WebRTC connection, not camera or microphone permissions. Socket and peer events update the model, and late media events are ignored after departure or ending a call.
+
 ## Call troubleshooting
 
 Open Relay over HTTPS (or localhost) so browsers can access camera and microphone. If a call works on the same network but not across networks, check that TURN credentials are configured and that both clients can reach the relay. Test the TURN URL and credentials with the WebRTC Trickle ICE sample and look for a `relay` candidate. Restart Relay after changing environment variables. Test an actual call on two networks; obtaining a relay candidate alone does not prove media can flow between participants.
+
+Relay's application diagnostics use fixed messages and do not include call payloads, room IDs, invite links, credentials, SDP, or ICE addresses. Detailed connection progress is logged only in development. Next.js development request logs and browser-to-terminal forwarding are disabled because invite links contain room IDs. Configure any reverse proxy, hosting platform, and TURN provider separately: their access logs or diagnostics may record URLs, IP addresses, or other connection metadata. Remove sensitive information before sharing logs or screenshots.
 
 ## TURN configuration
 

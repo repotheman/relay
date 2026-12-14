@@ -1,5 +1,43 @@
 import { test, expect } from '@playwright/test'
 
+test('a peer leaving during negotiation does not report a stale call failure', async ({ browser }) => {
+  const context = await browser.newContext({ permissions: ['camera', 'microphone'] })
+  const host = await context.newPage()
+  await host.goto('/')
+  await expect(host.locator('html')).toHaveAttribute('data-relay-theme', /^(light|dark)$/, { timeout: 30_000 })
+  const room = await host.locator('#room').inputValue()
+  await host.getByRole('button', { name: /Join room/ }).click()
+  await expect(host.getByText('Waiting for your partner…')).toBeVisible()
+
+  const guest = await context.newPage()
+  await guest.addInitScript(() => {
+    let rejectDescription: (() => void) | undefined
+    const original = RTCPeerConnection.prototype.setRemoteDescription
+    RTCPeerConnection.prototype.setRemoteDescription = function (description) {
+      if (description?.type !== 'offer') return Reflect.apply(original, this, [description]) as Promise<void>
+      return new Promise<void>((_, reject) => {
+        rejectDescription = () => reject(new Error('Peer closed'))
+      })
+    }
+    Object.assign(window, {
+      descriptionPending: () => !!rejectDescription,
+      rejectPendingDescription: () => rejectDescription?.(),
+    })
+  })
+  await guest.goto(`/?room=${room}`)
+  await expect(guest.locator('html')).toHaveAttribute('data-relay-theme', /^(light|dark)$/, { timeout: 30_000 })
+  await guest.getByRole('button', { name: /Join room/ }).click()
+  await expect.poll(() => guest.evaluate(() => (window as unknown as { descriptionPending: () => boolean }).descriptionPending())).toBe(true)
+  await host.getByRole('button', { name: 'Leave call' }).click()
+  await expect(guest.getByText('Waiting for your partner…')).toBeVisible()
+  await guest.evaluate(async () => {
+    ;(window as unknown as { rejectPendingDescription: () => void }).rejectPendingDescription()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  })
+  await expect(guest.getByText('Could not establish the call. Retry the connection.')).toHaveCount(0)
+  await context.close()
+})
+
 test('preview, waiting, call, partner departure and rejoin', async ({ browser }) => {
   const context = await browser.newContext({ permissions: ['camera', 'microphone'] })
   const host = await context.newPage()
